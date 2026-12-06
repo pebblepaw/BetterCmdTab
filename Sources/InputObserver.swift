@@ -11,16 +11,22 @@ final class InputObserver {
         guard tap == nil else { return }
         let types: [CGEventType] = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
-        guard let newTap = CGEvent.tapCreate(
+        let callback: CGEventTapCallBack = { _, type, event, context in
+            if let context {
+                Unmanaged<InputObserver>.fromOpaque(context).takeUnretainedValue().receive(type, event)
+            }
+            // Listen-only is enforced by WindowServer; always return the ORIGINAL event too.
+            return Unmanaged.passUnretained(event)
+        }
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        let createdTap = CGEvent.tapCreate(
             tap: .cghidEventTap, place: .headInsertEventTap, options: .listenOnly,
-            eventsOfInterest: mask, callback: { _, type, event, context in
-                if let context {
-                    Unmanaged<InputObserver>.fromOpaque(context).takeUnretainedValue().receive(type, event)
-                }
-                // Listen-only is enforced by WindowServer; always return the ORIGINAL event too.
-                return Unmanaged.passUnretained(event)
-            }, userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
+            eventsOfInterest: mask, callback: callback, userInfo: userInfo
+        ) ?? CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+            eventsOfInterest: mask, callback: callback, userInfo: userInfo
+        )
+        guard let newTap = createdTap else {
             Diagnostics.log.notice("input state=unavailable")
             return
         }

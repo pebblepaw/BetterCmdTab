@@ -9,7 +9,7 @@ final class SwitchCoordinator {
         let started = AXAccess.now
         let deadline: TimeInterval
         var window: AXUIElement?
-        var sawWindows = false
+        var sawEligibleWindows = false
         var reopenGate = ReopenGate()
         var changed = false
         var raised = false
@@ -157,8 +157,6 @@ final class SwitchCoordinator {
             }
             if transaction.window == nil {
                 let snapshot = try inventory.refresh(entry, access: access)
-                transaction.sawWindows = transaction.sawWindows || !entry.windows.isEmpty || !snapshot.listed.isEmpty
-                if transaction.sawWindows { _ = transaction.reopenGate.observe(.windowsPresent, now: AXAccess.now) }
                 var candidates: [(AXUIElement, Bool)] = []
                 for window in entry.windows {
                     do {
@@ -168,6 +166,10 @@ final class SwitchCoordinator {
                     } catch AXFailure.api(.invalidUIElement) {
                         inventory.forget(window, in: entry)
                     }
+                }
+                if !candidates.isEmpty {
+                    transaction.sawEligibleWindows = true
+                    _ = transaction.reopenGate.observe(.windowsPresent, now: AXAccess.now)
                 }
                 let visible = candidates.filter { !$0.1 }.map { $0.0 }
                 let minimized = candidates.filter { $0.1 }.map { $0.0 }
@@ -179,9 +181,7 @@ final class SwitchCoordinator {
                 }
                 transaction.window = choose(visible) ?? choose(minimized)
                 if transaction.window == nil {
-                    let knownEmpty = snapshot.listed.isEmpty && entry.windows.isEmpty &&
-                        snapshot.focused == nil && snapshot.main == nil && !transaction.sawWindows
-                    guard knownEmpty else { finish(transaction, "no_eligible_window"); return }
+                    guard !transaction.sawEligibleWindows else { finish(transaction, "no_eligible_window"); return }
                     if transaction.reopenSent { retry(transaction); return }
                     if transaction.reopenGate.observe(.empty, now: AXAccess.now) {
                         try reopen(transaction, access: access)
