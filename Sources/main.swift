@@ -110,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var status = AXIsProcessTrusted() ? UIStrings.accessibilityEnabled : UIStrings.accessibilityMissing
         status += wasListening ? UIStrings.inputEnabled : UIStrings.inputUnavailable
         status += timeoutReady ? "" : UIStrings.timeoutFailed
+        status += "\nLast switch: \(coordinator.lastOutcomeSummary)"
         status += UIStrings.observationHelp
         var loginRegistered = false
         if #available(macOS 13.0, *) {

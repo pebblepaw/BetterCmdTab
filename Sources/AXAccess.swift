@@ -113,9 +113,13 @@ struct AXAccess {
     }
 
     func eligible(_ window: AXUIElement) throws -> Bool {
-        guard try string(window, kAXRoleAttribute) == kAXWindowRole else { return false }
-        let subrole = try string(window, kAXSubroleAttribute)
-        return subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole
+        do {
+            guard try string(window, kAXRoleAttribute) == kAXWindowRole else { return false }
+            let subrole = try string(window, kAXSubroleAttribute)
+            return subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole
+        } catch AXFailure.api(.noValue), AXFailure.api(.attributeUnsupported) {
+            return false
+        }
     }
 
     func set(_ element: AXUIElement, _ attribute: String, _ value: Bool) throws {
