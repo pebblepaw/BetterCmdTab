@@ -3,22 +3,32 @@ import Cocoa
 import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var statusItem: NSStatusItem!
-    private var accessibilityMenuItem: NSMenuItem!
-    private var loginMenuItem: NSMenuItem!
     private var activationObserver: NSObjectProtocol?
     private var flagsMonitor: Any?
-    private var permissionTimer: Timer?
     private let workQueue = DispatchQueue(label: "io.github.bettercmdtab.restore", qos: .userInteractive)
 
     private var wasCommandDown = false
     private var lastCommandReleaseTime: TimeInterval = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupStatusBar()
+        // Prevent duplicate instances: if already running, exit silently (the running instance
+        // handles reopen if the user launched it again to access controls).
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        if running.count > 1 {
+            NSApplication.shared.terminate(nil)
+            return
+        }
+
         observeCommandKeyPassively()
         observeAppActivations()
-        ensureAccessibility()
+        promptAccessibilityIfNeeded()
+    }
+
+    /// Re-launching BetterCmdTab while it's already running opens a minimal control dialog
+    /// so you can check Accessibility, toggle Launch at Login, or quit without a menu bar icon.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showControlDialog()
+        return false
     }
 
     /// Passively observes Command key release so we can tell a Command+Tab switch apart from
@@ -60,107 +70,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func setupStatusBar() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = statusItem.button {
-            let symbol = NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "BetterCmdTab")
-            symbol?.isTemplate = true
-            button.image = symbol
-        }
-
-        let menu = NSMenu()
-
-        accessibilityMenuItem = NSMenuItem(
-            title: "Accessibility: Checking…",
-            action: #selector(openAccessibilitySettings),
-            keyEquivalent: ""
-        )
-        accessibilityMenuItem.target = self
-        menu.addItem(accessibilityMenuItem)
-
-        menu.addItem(.separator())
-
-        loginMenuItem = NSMenuItem(
-            title: "Launch at Login",
-            action: #selector(toggleLaunchAtLogin),
-            keyEquivalent: ""
-        )
-        loginMenuItem.target = self
-        menu.addItem(loginMenuItem)
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(
-            title: "Quit BetterCmdTab",
-            action: #selector(quitApp),
-            keyEquivalent: "q"
-        )
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        statusItem.menu = menu
-        refreshMenuState()
-    }
-
-    private func ensureAccessibility() {
+    private func promptAccessibilityIfNeeded() {
         let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        if AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary) {
-            refreshMenuState()
-            return
-        }
-
-        refreshMenuState()
-        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
-            }
-            if AXIsProcessTrusted() {
-                timer.invalidate()
-                self.permissionTimer = nil
-                self.refreshMenuState()
-            }
-        }
+        _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
     }
 
-    private func refreshMenuState() {
-        if AXIsProcessTrusted() {
-            accessibilityMenuItem.title = "Accessibility: Enabled"
-            accessibilityMenuItem.isEnabled = false
+    private func showControlDialog() {
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
         } else {
-            accessibilityMenuItem.title = "Grant Accessibility Permission…"
-            accessibilityMenuItem.isEnabled = true
+            NSApp.activate(ignoringOtherApps: true)
         }
 
+        let alert = NSAlert()
+        alert.messageText = "BetterCmdTab is running"
+        let axStatus = AXIsProcessTrusted() ? "Enabled" : "Not granted (enable in Privacy & Security → Accessibility)"
+        var loginStatus = ""
+        var loginEnabled = false
         if #available(macOS 13.0, *) {
-            loginMenuItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
-        } else {
-            loginMenuItem.isHidden = true
+            loginEnabled = (SMAppService.mainApp.status == .enabled)
+            loginStatus = "\nLaunch at Login: \(loginEnabled ? "On" : "Off")"
         }
-    }
+        alert.informativeText = "Accessibility: \(axStatus)\(loginStatus)"
 
-    @objc private func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+        alert.addButton(withTitle: "OK")
+        if #available(macOS 13.0, *) {
+            alert.addButton(withTitle: loginEnabled ? "Disable Launch at Login" : "Enable Launch at Login")
         }
-    }
+        alert.addButton(withTitle: "Quit BetterCmdTab")
 
-    @objc private func toggleLaunchAtLogin() {
-        guard #available(macOS 13.0, *) else { return }
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
+        let response = alert.runModal()
+        if #available(macOS 13.0, *) {
+            if response == .alertSecondButtonReturn {
+                try? loginEnabled ? SMAppService.mainApp.unregister() : SMAppService.mainApp.register()
+            } else if response == .alertThirdButtonReturn {
+                NSApplication.shared.terminate(nil)
             }
-        } catch {
-            // Ignored if app is not in /Applications or registration is denied.
+        } else if response == .alertSecondButtonReturn {
+            NSApplication.shared.terminate(nil)
         }
-        refreshMenuState()
-    }
-
-    @objc private func quitApp() {
-        NSApplication.shared.terminate(nil)
     }
 }
 
