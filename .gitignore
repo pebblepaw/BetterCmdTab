@@ -1,0 +1,4 @@
+build/
+*.app
+*.mov
+.DS_Store
