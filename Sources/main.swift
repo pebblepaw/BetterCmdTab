@@ -3,112 +3,146 @@ import Cocoa
 import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var activationObserver: NSObjectProtocol?
-    private var flagsMonitor: Any?
-    private let workQueue = DispatchQueue(label: "io.github.bettercmdtab.restore", qos: .userInteractive)
-
-    private var wasCommandDown = false
-    private var lastCommandReleaseTime: TimeInterval = 0
+    private let input = InputObserver()
+    private let coordinator = SwitchCoordinator()
+    private var observers: [NSObjectProtocol] = []
+    private var healthTimer: Timer?
+    private var terminationSignal: DispatchSourceSignal?
+    private var timeoutReady = false
+    private var suspended = false
+    private var sessionInactive = false
+    private var showingControls = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Prevent duplicate instances: if already running, exit silently (the running instance
-        // handles reopen if the user launched it again to access controls).
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
-        if running.count > 1 {
-            NSApplication.shared.terminate(nil)
+        let duplicates = NSRunningApplication.runningApplications(withBundleIdentifier: "io.github.bettercmdtab")
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let ownDate = NSRunningApplication.current.launchDate ?? .distantFuture
+        if duplicates.contains(where: {
+            guard $0.processIdentifier != ownPID else { return false }
+            let date = $0.launchDate ?? .distantFuture
+            return date < ownDate || (date == ownDate && $0.processIdentifier < ownPID)
+        }) {
+            NSApp.terminate(nil)
             return
         }
-
-        observeCommandKeyPassively()
-        observeAppActivations()
-        promptAccessibilityIfNeeded()
+        // Passing the SYSTEM-WIDE object sets the default for every AX message in this process.
+        let error = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.05)
+        timeoutReady = error == .success
+        if !timeoutReady { Diagnostics.log.error("startup state=timeout_failed ax=\(error.rawValue, privacy: .public)") }
+        input.onAction = { [weak self] in self?.coordinator.handle($0) }
+        observeWorkspace()
+        // --install requests TERM. Let AppKit perform normal shutdown before replacement.
+        signal(SIGTERM, SIG_IGN)
+        let signalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        signalSource.setEventHandler { NSApp.terminate(nil) }
+        signalSource.resume()
+        terminationSignal = signalSource
+        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let trusted = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+        Diagnostics.log.notice("accessibility enabled=\(trusted, privacy: .public)")
+        updateHealth()
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.updateHealth() }
     }
 
-    /// Re-launching BetterCmdTab while it's already running opens a minimal control dialog
-    /// so you can check Accessibility, toggle Launch at Login, or quit without a menu bar icon.
+    func applicationWillTerminate(_ notification: Notification) {
+        input.stop()
+        coordinator.setEnabled(false)
+        healthTimer?.invalidate()
+        terminationSignal?.cancel()
+        for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showControlDialog()
+        showControls()
         return false
     }
 
-    /// Passively observes Command key release so we can tell a Command+Tab switch apart from
-    /// clicking the empty Desktop (which activates Finder without Command). Never intercepts keys.
-    private func observeCommandKeyPassively() {
-        flagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            guard let self else { return }
-            let commandDown = event.modifierFlags.contains(.command)
-            if self.wasCommandDown && !commandDown {
-                self.lastCommandReleaseTime = ProcessInfo.processInfo.systemUptime
-            }
-            self.wasCommandDown = commandDown
+    private func updateHealth() {
+        let ready = timeoutReady && AXIsProcessTrusted() && !suspended && !sessionInactive && !showingControls
+        if ready {
+            if !input.available { input.stop(); input.start() }
+        } else if input.available {
+            input.stop()
+        }
+        coordinator.setEnabled(ready && input.available)
+    }
+
+    private func observeWorkspace() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didActivateApplicationNotification,
+                     NSWorkspace.didTerminateApplicationNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                switch note.name {
+                case NSWorkspace.didActivateApplicationNotification: self.coordinator.activated(app)
+                case NSWorkspace.didTerminateApplicationNotification: self.coordinator.terminated(app)
+                default: self.coordinator.enumerate(app)
+                }
+            })
+        }
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
+                     NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self else { return }
+                switch note.name {
+                case NSWorkspace.willSleepNotification: self.suspended = true
+                case NSWorkspace.didWakeNotification: self.suspended = false
+                case NSWorkspace.sessionDidResignActiveNotification: self.sessionInactive = true
+                default: self.sessionInactive = false
+                }
+                self.coordinator.cancel()
+                self.updateHealth()
+            })
         }
     }
 
-    private func observeAppActivations() {
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let self,
-                  AXIsProcessTrusted(),
-                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.activationPolicy == .regular,
-                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-                return
-            }
-
-            let now = ProcessInfo.processInfo.systemUptime
-            let recentlyUsedCommand = self.wasCommandDown || (now - self.lastCommandReleaseTime) < 0.6
-            let allowReopenWindowless = recentlyUsedCommand && NSEvent.pressedMouseButtons == 0
-
-            // Brief delay lets macOS finish activating the app before checking on-screen windows.
-            self.workQueue.asyncAfter(deadline: .now() + 0.06) {
-                guard !app.isTerminated, app.isActive else { return }
-                WindowUnminimizer.restoreIfNeeded(app, allowReopenWindowless: allowReopenWindowless)
-            }
-        }
-    }
-
-    private func promptAccessibilityIfNeeded() {
-        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-    }
-
-    private func showControlDialog() {
-        if #available(macOS 14.0, *) {
-            NSApp.activate()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-        }
+    private func showControls() {
+        guard !showingControls else { return }
+        let wasListening = input.available
+        showingControls = true
+        updateHealth()
+        defer { showingControls = false; updateHealth() }
+        if #available(macOS 14.0, *) { NSApp.activate() }
+        else { NSApp.activate(ignoringOtherApps: true) }
 
         let alert = NSAlert()
-        alert.messageText = "BetterCmdTab is running"
-        let axStatus = AXIsProcessTrusted() ? "Enabled" : "Not granted (enable in Privacy & Security → Accessibility)"
-        var loginStatus = ""
-        var loginEnabled = false
+        alert.messageText = UIStrings.title
+        var status = AXIsProcessTrusted() ? UIStrings.accessibilityEnabled : UIStrings.accessibilityMissing
+        status += wasListening ? UIStrings.inputEnabled : UIStrings.inputUnavailable
+        status += timeoutReady ? "" : UIStrings.timeoutFailed
+        status += UIStrings.observationHelp
+        var loginRegistered = false
         if #available(macOS 13.0, *) {
-            loginEnabled = (SMAppService.mainApp.status == .enabled)
-            loginStatus = "\nLaunch at Login: \(loginEnabled ? "On" : "Off")"
-        }
-        alert.informativeText = "Accessibility: \(axStatus)\(loginStatus)"
-
-        alert.addButton(withTitle: "OK")
+            switch SMAppService.mainApp.status {
+            case .enabled: status += UIStrings.loginEnabled; loginRegistered = true
+            case .requiresApproval: status += UIStrings.loginApproval; loginRegistered = true
+            case .notRegistered: status += UIStrings.loginDisabled
+            case .notFound: status += UIStrings.loginUnavailable
+            @unknown default: status += UIStrings.loginUnavailable
+            }
+        } else { status += UIStrings.loginUnsupported }
+        alert.informativeText = status
+        alert.addButton(withTitle: UIStrings.ok)
         if #available(macOS 13.0, *) {
-            alert.addButton(withTitle: loginEnabled ? "Disable Launch at Login" : "Enable Launch at Login")
+            alert.addButton(withTitle: loginRegistered ? UIStrings.disableLogin : UIStrings.enableLogin)
         }
-        alert.addButton(withTitle: "Quit BetterCmdTab")
-
+        alert.addButton(withTitle: UIStrings.quit)
         let response = alert.runModal()
         if #available(macOS 13.0, *) {
             if response == .alertSecondButtonReturn {
-                try? loginEnabled ? SMAppService.mainApp.unregister() : SMAppService.mainApp.register()
-            } else if response == .alertThirdButtonReturn {
-                NSApplication.shared.terminate(nil)
-            }
-        } else if response == .alertSecondButtonReturn {
-            NSApplication.shared.terminate(nil)
-        }
+                do {
+                    if loginRegistered { try SMAppService.mainApp.unregister() }
+                    else { try SMAppService.mainApp.register() }
+                    if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+                } catch {
+                    Diagnostics.log.error("login outcome=failed")
+                    let failure = NSAlert()
+                    failure.messageText = UIStrings.loginFailed
+                    failure.informativeText = UIStrings.loginFailedHelp
+                    failure.runModal()
+                }
+            } else if response == .alertThirdButtonReturn { NSApp.terminate(nil) }
+        } else if response == .alertSecondButtonReturn { NSApp.terminate(nil) }
     }
 }
 

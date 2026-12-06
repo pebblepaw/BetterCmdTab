@@ -1,0 +1,21 @@
+/// User-facing copy lives here, separate from lifecycle and restoration logic.
+enum UIStrings {
+    static let title = "BetterCmdTab is running"
+    static let accessibilityEnabled = "Accessibility: Enabled"
+    static let accessibilityMissing = "Accessibility: Not granted. Enable BetterCmdTab in System Settings → Privacy & Security → Accessibility."
+    static let inputEnabled = "\nShortcut observation: Available (paused while these controls are open)"
+    static let inputUnavailable = "\nShortcut observation: Paused or unavailable"
+    static let timeoutFailed = "\nRestoration paused: Accessibility timeout setup failed."
+    static let observationHelp = "\nShortcut observation needs a listen-only event tap. If macOS denies it, restoration pauses; check Privacy & Security → Input Monitoring. Permission changes are detected automatically."
+    static let loginEnabled = "\nLaunch at Login: On"
+    static let loginApproval = "\nLaunch at Login: Waiting for approval in System Settings → General → Login Items."
+    static let loginDisabled = "\nLaunch at Login: Off"
+    static let loginUnavailable = "\nLaunch at Login: Unavailable for this installation."
+    static let loginUnsupported = "\nLaunch at Login: Requires macOS 13 or later."
+    static let ok = "OK"
+    static let disableLogin = "Disable Launch at Login"
+    static let enableLogin = "Enable Launch at Login"
+    static let quit = "Quit BetterCmdTab"
+    static let loginFailed = "Launch at Login could not be updated"
+    static let loginFailedHelp = "Install BetterCmdTab in Applications, then check System Settings → General → Login Items."
+}
