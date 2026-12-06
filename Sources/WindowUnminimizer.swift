@@ -15,8 +15,8 @@ private func _GetProcessForPID(
     _ psn: UnsafeMutablePointer<ProcessSerialNumber>
 ) -> OSStatus
 
-/// Restores an activated application's minimized window (including across Spaces),
-/// or reopens a window for apps like Finder when switched to via Command+Tab.
+/// Restores an activated application's minimized window (including across Spaces and long-lived apps),
+/// or reopens a window for windowless apps like Finder when switched to via Command+Tab.
 enum WindowUnminimizer {
     private static let slpsUserGenerated: UInt32 = 0x200
 
@@ -36,26 +36,42 @@ enum WindowUnminimizer {
         let pid = app.processIdentifier
         guard !hasOnScreenWindow(pid: pid) else { return }
 
-        // 1. Try un-minimizing from standard AX window lists (current Space).
+        // 1. Fast path: un-minimize from standard AX window lists (current Space).
         if let wid = unminimizeFromAXWindows(pid: pid) {
             frontWindow(pid: pid, wid: wid)
             return
         }
 
-        // 2. Fallback for windows minimized on another Space: resolve via remote AX tokens.
+        // 2. Cross-Space path: find off-screen normal windows ordered largest-first,
+        // front the largest one to bring its Space into view, and retry AX un-minimize.
         let offScreenWids = candidateOffScreenWindowIDs(pid: pid)
-        if !offScreenWids.isEmpty, let wid = unminimizeViaRemoteToken(pid: pid, targetWids: offScreenWids) {
-            frontWindow(pid: pid, wid: wid)
-            return
+        if let largestWid = offScreenWids.first {
+            frontWindow(pid: pid, wid: largestWid)
+            Thread.sleep(forTimeInterval: 0.08)
+            if let wid = unminimizeFromAXWindows(pid: pid) {
+                frontWindow(pid: pid, wid: wid)
+                return
+            }
+            if let wid = unminimizeViaRemoteToken(pid: pid, targetWids: Set(offScreenWids)) {
+                frontWindow(pid: pid, wid: wid)
+                return
+            }
         }
 
-        // 3. Fallback when an app (like Finder) has zero open/minimized windows and was
-        // switched to via Command+Tab: send LaunchServices reopen (same as clicking its Dock icon).
-        if allowReopenWindowless, let bundleURL = app.bundleURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in }
+        // 3. Universal Dock-click reopen fallback: /usr/bin/open sends LaunchServices' native
+        // reopen event even when the app is already active (works for long-lived apps like
+        // Calendar, Spotify, and windowless Finder on Command+Tab).
+        if !hasOnScreenWindow(pid: pid), (!offScreenWids.isEmpty || allowReopenWindowless),
+           let bundlePath = app.bundleURL?.path {
+            reopenViaLaunchServices(bundlePath: bundlePath)
         }
+    }
+
+    private static func reopenViaLaunchServices(bundlePath: String) {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        task.arguments = [bundlePath]
+        try? task.run()
     }
 
     private static func frontWindow(pid: pid_t, wid: CGWindowID) {
@@ -90,7 +106,8 @@ enum WindowUnminimizer {
         return false
     }
 
-    private static func candidateOffScreenWindowIDs(pid: pid_t) -> Set<CGWindowID> {
+    /// Returns off-screen normal window IDs owned by `pid`, sorted by area descending.
+    private static func candidateOffScreenWindowIDs(pid: pid_t) -> [CGWindowID] {
         guard let list = CGWindowListCopyWindowInfo(
             [.optionAll, .excludeDesktopElements],
             kCGNullWindowID
@@ -98,7 +115,7 @@ enum WindowUnminimizer {
             return []
         }
 
-        var wids = Set<CGWindowID>()
+        var matches: [(wid: CGWindowID, area: CGFloat)] = []
         for info in list {
             guard let ownerPid = info[kCGWindowOwnerPID as String] as? pid_t, ownerPid == pid,
                   let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
@@ -110,10 +127,10 @@ enum WindowUnminimizer {
             }
             let onScreen = info[kCGWindowIsOnscreen as String] as? Bool ?? false
             if !onScreen && width > 100 && height > 100 {
-                wids.insert(wid)
+                matches.append((wid, width * height))
             }
         }
-        return wids
+        return matches.sorted { $0.area > $1.area }.map(\.wid)
     }
 
     private static func unminimizeFromAXWindows(pid: pid_t) -> CGWindowID? {
@@ -154,10 +171,10 @@ enum WindowUnminimizer {
         var magic: Int32 = 0x636f636f // "coco"
         memcpy(bytes + 8, &magic, 4)
 
-        let deadline = CFAbsoluteTimeGetCurrent() + 0.30
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.15
         var elementID: UInt64 = 0
 
-        while CFAbsoluteTimeGetCurrent() < deadline && elementID < 100_000 {
+        while CFAbsoluteTimeGetCurrent() < deadline && elementID < 50_000 {
             memcpy(bytes + 12, &elementID, 8)
             elementID += 1
 
