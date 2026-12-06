@@ -108,10 +108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.messageText = UIStrings.title
         var status = AXIsProcessTrusted() ? UIStrings.accessibilityEnabled : UIStrings.accessibilityMissing
-        status += wasListening ? UIStrings.inputEnabled : UIStrings.inputUnavailable
-        status += timeoutReady ? "" : UIStrings.timeoutFailed
-        status += "\nLast switch: \(coordinator.lastOutcomeSummary)"
-        status += UIStrings.observationHelp
+        if !wasListening { status += UIStrings.inputUnavailable }
+        if !timeoutReady { status += UIStrings.timeoutFailed }
         var loginRegistered = false
         if #available(macOS 13.0, *) {
             switch SMAppService.mainApp.status {

@@ -4,12 +4,13 @@ final class InputObserver {
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var intent = SwitchIntent()
+    private var releaseTimer: Timer?
     var onAction: ((SwitchIntent.Action) -> Void)?
     var available: Bool { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
 
     func start() {
         guard tap == nil else { return }
-        let types: [CGEventType] = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         let callback: CGEventTapCallBack = { _, type, event, context in
             if let context {
@@ -43,7 +44,7 @@ final class InputObserver {
     }
 
     func stop() {
-        onAction?(intent.observe(.lost, command: false))
+        deliver(intent.observe(.lost, command: false))
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
         source = nil
@@ -54,6 +55,10 @@ final class InputObserver {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             // A missed event makes the current gesture untrustworthy. Recreate on the health tick.
             stop()
+            return
+        }
+        if type == .keyUp {
+            reconcile(event.flags)
             return
         }
         let input: SwitchIntent.Input
@@ -73,6 +78,27 @@ final class InputObserver {
         let flags = event.flags
         let action = intent.observe(input, command: flags.contains(.maskCommand),
                                     incompatibleModifiers: !flags.intersection([.maskAlternate, .maskControl]).isEmpty)
-        if action != .none { onAction?(action) }
+        deliver(action)
+    }
+
+    private func reconcile(_ flags: CGEventFlags) {
+        deliver(intent.reconcile(command: flags.contains(.maskCommand),
+                                 incompatibleModifiers: !flags.intersection([.maskAlternate, .maskControl]).isEmpty))
+    }
+
+    private func deliver(_ action: SwitchIntent.Action) {
+        guard action != .none else { return }
+        releaseTimer?.invalidate()
+        releaseTimer = nil
+        if action == .began {
+            let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                guard self.available else { self.stop(); return }
+                self.reconcile(CGEventSource.flagsState(.combinedSessionState))
+            }
+            releaseTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        onAction?(action)
     }
 }

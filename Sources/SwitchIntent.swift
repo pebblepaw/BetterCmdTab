@@ -4,6 +4,13 @@ struct SwitchIntent {
     enum Action: Equatable { case none, began, committed, cancelled }
     private(set) var selecting = false
 
+    // A release may be absent from the tap even though its Cmd+Tab key-down arrived.
+    // Reconciliation can finish an observed gesture, never invent one from activation.
+    mutating func reconcile(command: Bool, incompatibleModifiers: Bool = false) -> Action {
+        guard selecting else { return .none }
+        return observe(.flags, command: command, incompatibleModifiers: incompatibleModifiers)
+    }
+
     mutating func observe(_ input: Input, command: Bool, incompatibleModifiers: Bool = false) -> Action {
         if input == .lost || input == .mouse || input == .escape || incompatibleModifiers {
             selecting = false
@@ -24,6 +31,19 @@ struct SwitchIntent {
             return .cancelled
         }
         return .none
+    }
+}
+
+/// Require settled, successful absence reads after trying to present an existing window.
+/// Unlike ReopenGate, this permits Finder recovery when its windows remain on another Space.
+struct FinderVisibilityGate {
+    private var absentSince: Double?
+
+    mutating func observe(onScreen: Bool?, now: Double) -> Bool {
+        guard onScreen == false else { absentSince = nil; return false }
+        if let absentSince { return now - absentSince >= 0.35 }
+        absentSince = now
+        return false
     }
 }
 

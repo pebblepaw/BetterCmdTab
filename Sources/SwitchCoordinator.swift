@@ -11,6 +11,7 @@ final class SwitchCoordinator {
         var window: AXUIElement?
         var sawEligibleWindows = false
         var reopenGate = ReopenGate()
+        var finderVisibilityGate = FinderVisibilityGate()
         var changed = false
         var raised = false
         var reopenSent = false
@@ -33,7 +34,6 @@ final class SwitchCoordinator {
     private var target: AppIdentity? // Main thread only
     private var pending: UInt64? // Main thread only
     private var enabled = false // Main thread only
-    private(set) var lastOutcomeSummary = "None yet" // Main thread only
 
     func setEnabled(_ newValue: Bool) {
         guard newValue != enabled else { return }
@@ -151,6 +151,10 @@ final class SwitchCoordinator {
         let access = access(for: transaction)
         do {
             try access.check()
+            if transaction.app.isHidden {
+                transaction.app.unhide()
+                transaction.changed = true
+            }
             let entry = try inventory.entry(for: transaction.app, access: access)
             if transaction.reopenSent && !transaction.reopenCompleted {
                 retry(transaction)
@@ -221,6 +225,16 @@ final class SwitchCoordinator {
                 return
             }
             if try presented(window, in: entry, access: access) {
+                let isFinder = transaction.app.bundleIdentifier == "com.apple.finder"
+                if isFinder, !transaction.reopenSent,
+                   let onScreen = hasOnScreenNormalWindow(pid: transaction.identity.pid), !onScreen {
+                    if transaction.finderVisibilityGate.observe(onScreen: false, now: AXAccess.now) {
+                        try reopen(transaction, access: access)
+                    } else {
+                        retry(transaction)
+                    }
+                    return
+                }
                 entry.lastFocused = window
                 finish(transaction, transaction.reopenSent ? "reopened" : (transaction.changed ? "restored" : "already_presented"))
                 return
@@ -253,8 +267,50 @@ final class SwitchCoordinator {
         return CFEqual(focused, window)
     }
 
+    private func hasOnScreenNormalWindow(pid: pid_t) -> Bool? {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard let ownerPid = info[kCGWindowOwnerPID as String] as? pid_t, ownerPid == pid,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let width = bounds["Width"] as? CGFloat,
+                  let height = bounds["Height"] as? CGFloat else {
+                continue
+            }
+            let alpha = info[kCGWindowAlpha as String] as? CGFloat ?? 1
+            if alpha > 0 && width > 50 && height > 50 {
+                return true
+            }
+        }
+        return false
+    }
+
     private func reopen(_ transaction: Transaction, access: AXAccess) throws {
         try access.check()
+        if transaction.app.bundleIdentifier == "com.apple.finder" {
+            transaction.reopenSent = true
+            transaction.window = nil
+            transaction.raised = false
+            let homeURL = FileManager.default.homeDirectoryForCurrentUser
+            DispatchQueue.main.async {
+                let opened = NSWorkspace.shared.open(homeURL)
+                self.queue.async {
+                    guard self.transaction === transaction else { return }
+                    if opened {
+                        transaction.reopenCompleted = true
+                    } else {
+                        self.finish(transaction, "reopen_failed")
+                    }
+                }
+            }
+            retry(transaction)
+            return
+        }
         guard let url = transaction.app.bundleURL, url.isFileURL else { finish(transaction, "reopen_unavailable"); return }
         transaction.reopenSent = true
         let configuration = NSWorkspace.OpenConfiguration()
@@ -293,9 +349,6 @@ final class SwitchCoordinator {
         guard self.transaction === transaction else { return }
         self.transaction = nil
         let elapsed = Int((AXAccess.now - transaction.started) * 1_000)
-        let appName = transaction.app.localizedName ?? "pid \(transaction.identity.pid)"
-        let summary = "\(appName) → \(outcome) (\(elapsed)ms, ax=\(transaction.lastAX))"
-        DispatchQueue.main.async { self.lastOutcomeSummary = summary }
         Diagnostics.log.notice("transaction id=\(transaction.id, privacy: .public) outcome=\(outcome, privacy: .public) attempts=\(transaction.attempts, privacy: .public) elapsed_ms=\(elapsed, privacy: .public) ax=\(transaction.lastAX, privacy: .public)")
     }
 }

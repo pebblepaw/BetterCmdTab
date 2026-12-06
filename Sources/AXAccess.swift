@@ -98,8 +98,9 @@ struct AXAccess {
             let raw = try value(element, attribute)
             guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { throw AXFailure.malformed }
             return (raw as! AXUIElement)
-        } catch AXFailure.api(.noValue) {
-            return nil // Only an explicit noValue means known absence.
+        } catch AXFailure.api(.noValue), AXFailure.api(.attributeUnsupported) {
+            // Focus/main are optional supplements to AXWindows, not prerequisites for it.
+            return nil
         }
     }
 
@@ -116,10 +117,16 @@ struct AXAccess {
         do {
             guard try string(window, kAXRoleAttribute) == kAXWindowRole else { return false }
             let subrole = try string(window, kAXSubroleAttribute)
-            return subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole
+            return Self.eligible(role: kAXWindowRole, subrole: subrole)
         } catch AXFailure.api(.noValue), AXFailure.api(.attributeUnsupported) {
             return false
         }
+    }
+
+    static func eligible(role: String, subrole: String) -> Bool {
+        // Finder's Desktop is not a standard/dialog window. Never inspect its title,
+        // children, or content, and never let it prevent windowless recovery.
+        role == kAXWindowRole && (subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole)
     }
 
     func set(_ element: AXUIElement, _ attribute: String, _ value: Bool) throws {
