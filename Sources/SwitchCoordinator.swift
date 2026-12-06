@@ -201,13 +201,7 @@ final class SwitchCoordinator {
                 retry(transaction)
                 return
             }
-            if try presented(window, in: entry, access: access) {
-                entry.lastFocused = window
-                finish(transaction, transaction.reopenSent ? "reopened" : (transaction.changed ? "restored" : "already_presented"))
-                return
-            }
             if !transaction.raised {
-                transaction.changed = true
                 do {
                     try access.set(window, kAXMainAttribute, true)
                 } catch AXFailure.api(.attributeUnsupported) {
@@ -215,9 +209,21 @@ final class SwitchCoordinator {
                     Diagnostics.log.debug("presentation state=main_unsupported")
                 }
                 try access.raise(window)
+                if #available(macOS 14.0, *) {
+                    transaction.app.activate()
+                } else {
+                    transaction.app.activate(options: [.activateIgnoringOtherApps])
+                }
                 transaction.raised = true
+                // A successful mutation is not success until a subsequent read verifies presentation.
+                retry(transaction)
+                return
             }
-            // A successful mutation is not success until a subsequent read verifies presentation.
+            if try presented(window, in: entry, access: access) {
+                entry.lastFocused = window
+                finish(transaction, transaction.reopenSent ? "reopened" : (transaction.changed ? "restored" : "already_presented"))
+                return
+            }
             retry(transaction)
         } catch let failure as AXFailure {
             _ = transaction.reopenGate.observe(.unknown, now: AXAccess.now)
@@ -251,7 +257,7 @@ final class SwitchCoordinator {
         guard let url = transaction.app.bundleURL, url.isFileURL else { finish(transaction, "reopen_unavailable"); return }
         transaction.reopenSent = true
         let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false // A delayed completion must never steal focus back.
+        configuration.activates = true
         configuration.promptsUserIfNeeded = false
         configuration.addsToRecentItems = false
         configuration.createsNewApplicationInstance = false
